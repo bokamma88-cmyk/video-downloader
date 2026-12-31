@@ -56,8 +56,8 @@ class MotionReq(BaseModel):
     start: float = 0.2
     end: Optional[float] = None
     duration: float = 6.0
-    width: int = 1080
-    height: int = 1920
+    width: int = 720
+    height: int = 1280
     fps: int = 30
     crf: int = 23
     beat_audio: bool = False
@@ -100,10 +100,10 @@ def _bg_input(kind: str, w: int, h: int, fps: int, dur: float, color: str) -> li
 
 def _bg_filter(kind: str, w: int, h: int) -> str:
     if kind == "particles":
-        return f"scale={w}:{h}:flags=bicubic,gblur=sigma=5,eq=brightness=0.06:saturation=1.4,vignette=PI/6"
+        return f"scale={w}:{h}:flags=bilinear,gblur=sigma=5,eq=brightness=0.06:saturation=1.4"
     if kind == "black":
         return "null"
-    return "vignette=PI/6"
+    return "null"
 
 
 def _run(motion_id: str, req: MotionReq, logo: Optional[Path] = None) -> None:
@@ -194,7 +194,7 @@ def _run(motion_id: str, req: MotionReq, logo: Optional[Path] = None) -> None:
                 cmd += ["-vf", vf]
 
         out = outdir / "motion.mp4"
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(req.crf),
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", str(req.crf),
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=int(os.environ.get("JOB_TIMEOUT", "600")))
