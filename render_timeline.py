@@ -11,7 +11,9 @@ import pathlib
 import sys
 from pathlib import Path
 
-W, H = 1080, 1920
+import os
+W = int(os.environ.get("OUT_W", "1080"))
+H = int(os.environ.get("OUT_H", "1920"))
 FPS = 30
 
 
@@ -32,9 +34,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Cap,Cairo,92,&H00FFFFFF,&H00FFFFFF,&H99000000,&H00000000,-1,0,0,0,100,100,0,0,1,4,2,2,90,90,165,1
-Style: Title,Cairo,130,&H00FFFFFF,&H00FFFFFF,&HAA000000,&H88000000,-1,0,0,0,100,100,0,0,4,26,0,5,90,90,0,1
-Style: Place,Cairo,54,&H00FFFFFF,&H00FFFFFF,&H88000000,&H66000000,-1,0,0,0,100,100,0,0,4,14,0,7,60,60,120,1
+Style: Cap,Cairo,{capfs},&H00FFFFFF,&H00FFFFFF,&H99000000,&H00000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,90,90,{capmv},1
+Style: Title,Cairo,{titlefs},&H00FFFFFF,&H00FFFFFF,&HAA000000,&H88000000,-1,0,0,0,100,100,0,0,4,{titleout},0,5,90,90,0,1
+Style: Place,Cairo,{placefs},&H00FFFFFF,&H00FFFFFF,&H88000000,&H66000000,-1,0,0,0,100,100,0,0,4,14,0,7,60,60,120,1
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -60,7 +62,14 @@ def build_ass(spec, total):
             f"Dialogue: 2,{ass_time(c['start'])},{ass_time(c['end'])},Cap,,0,0,0,,"
             f"{{\\fad(220,180)\\blur2}}{c['text']}"
         )
-    return HEAD.format(w=W, h=H) + "\n".join(lines) + "\n"
+    capfs = max(28, int(H * 0.048))
+    titlefs = max(36, int(H * 0.068))
+    placefs = max(20, int(H * 0.028))
+    outline = max(2, int(H * 0.0035))
+    titleout = max(3, int(H * 0.006))
+    capmv = int(H * 0.10)
+    return HEAD.format(w=W, h=H, capfs=capfs, titlefs=titlefs, placefs=placefs,
+                       outline=outline, titleout=titleout, capmv=capmv) + "\n".join(lines) + "\n"
 
 
 def build(spec):
@@ -69,6 +78,8 @@ def build(spec):
     n = len(clips)
     parts = []
     vdur = []
+    null_idx = n
+    need_silence = any(not c.get("has_audio", True) for c in clips)
 
     for i, c in enumerate(clips):
         dur = float(c["end"]) - float(c["start"])
@@ -92,17 +103,24 @@ def build(spec):
             vf.append(f"tpad=stop_mode=clone:stop_duration={c['freeze']}")
         parts.append(f"[{i}:v]" + ",".join(vf) + f"[v{i}]")
 
-        af = [
-            f"atrim=start={c['start']}:end={c['end']}",
-            "asetpts=PTS-STARTPTS",
-            "aresample=48000",
-            "aformat=channel_layouts=stereo",
-        ]
-        if spd != 1.0:
-            af.append(f"atempo={min(max(spd,0.5),2.0):.3f}")
-        if c.get("freeze"):
-            af.append(f"apad=pad_dur={c['freeze']}")
-        parts.append(f"[{i}:a]" + ",".join(af) + f"[a{i}]")
+        if c.get("has_audio", True):
+            af = [
+                f"atrim=start={c['start']}:end={c['end']}",
+                "asetpts=PTS-STARTPTS",
+                "aresample=48000",
+                "aformat=channel_layouts=stereo",
+            ]
+            if spd != 1.0:
+                af.append(f"atempo={min(max(spd,0.5),2.0):.3f}")
+            if c.get("freeze"):
+                af.append(f"apad=pad_dur={c['freeze']}")
+            parts.append(f"[{i}:a]" + ",".join(af) + f"[a{i}]")
+        else:
+            # silent clip: take the same length of silence from the anullsrc input
+            parts.append(
+                f"[{null_idx}:a]atrim=start=0:end={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=48000,aformat=channel_layouts=stereo[a{i}]"
+            )
 
     # join video
     cur_v = "v0"
@@ -123,13 +141,20 @@ def build(spec):
     # glass band + captions
     parts.append(f"[{cur_v}]split=2[base][blursrc]")
     parts.append(
-        f"[blursrc]crop={W}:430:0:1400,boxblur=26:2,eq=brightness=0.10:saturation=1.25[band]"
+        f"[blursrc]crop={W}:{int(H*0.23)}:0:{H-int(H*0.23)-40},boxblur=22:2,eq=brightness=-0.04:saturation=1.15[band]"
     )
-    parts.append("[base][band]overlay=0:1400[withband]")
+    parts.append(f"[base][band]overlay=0:{H-int(H*0.23)-40}[withband]")
     parts.append(f"[withband]ass={spec['ass_path']}:fontsdir=/tmp/fonts[vfinal]")
 
     # audio: denoise + loudness, then music pad
-    parts.append(f"[{cur_a}]afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[voice]")
+    audio_opts = spec.get("audio", {})
+    chain = []
+    if audio_opts.get("denoise"):
+        chain.append("afftdn=nf=-25")
+    if audio_opts.get("normalize", True):
+        chain.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+    chain.append("aresample=48000")
+    parts.append(f"[{cur_a}]" + ",".join(chain) + "[voice]")
     music = spec.get("music", {})
     if music.get("enabled"):
         lvl = float(music.get("level", 0.06))
@@ -146,13 +171,15 @@ def build(spec):
         parts.append("[voice]anull[aout]")
 
     graph = ";".join(parts)
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning"]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "2", "-filter_threads", "1"]
     for c in clips:
         cmd += ["-i", c["file"]]
+    if need_silence:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     cmd += [
         "-filter_complex", graph,
         "-map", "[vfinal]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+        "-c:v", "libx264", "-preset", spec.get("preset", "ultrafast"), "-crf", str(spec.get("crf", 26)),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-c:a", "aac", "-b:a", "128k", "-shortest",
         spec["out"],
