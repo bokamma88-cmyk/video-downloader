@@ -1,0 +1,278 @@
+"""
+Video Downloader API — yt-dlp + FastAPI.
+
+Endpoints
+  GET  /health                 -> {"ok": true, "yt_dlp": "<version>", "ffmpeg": "<path|none>"}
+  POST /info     {"url": "..."} -> title/duration/thumbnail/formats (no download)
+  POST /download {"url": "...", "quality": "720"} -> {"job_id": "..."}
+  GET  /job/{job_id}           -> status, progress, metadata, file_url when done
+  GET  /file/{job_id}          -> the media file
+
+Job model keeps every request short (Render's proxy and phone clients both like that).
+Files live in /tmp and are deleted after FILE_TTL seconds.
+"""
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+BASE = Path("/tmp/vdl")
+BASE.mkdir(parents=True, exist_ok=True)
+
+FILE_TTL = int(os.environ.get("FILE_TTL", "3600"))          # seconds a finished file stays
+MAX_FILESIZE = os.environ.get("MAX_FILESIZE", "250M")        # yt-dlp --max-filesize
+JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
+
+# ---- ffmpeg (Render's python runtime has none; imageio-ffmpeg ships a static build)
+FFMPEG = None
+try:
+    import imageio_ffmpeg  # type: ignore
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = shutil.which("ffmpeg")
+
+# ---- optional cookies for sites that demand a login (YouTube bot checks, IG private)
+COOKIES = BASE / "cookies.txt"
+_cookie_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+if _cookie_b64:
+    try:
+        COOKIES.write_bytes(base64.b64decode(_cookie_b64))
+    except Exception:
+        pass
+
+app = FastAPI(title="video-downloader")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+JOBS: dict = {}
+LOCK = threading.Lock()
+
+
+def yt_dlp_version() -> str:
+    try:
+        out = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "--version"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return out.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def base_cmd() -> list:
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--restrict-filenames",
+        "--no-check-certificates",
+        "--socket-timeout", "30",
+        "--retries", "3",
+        "--max-filesize", MAX_FILESIZE,
+    ]
+    if FFMPEG:
+        cmd += ["--ffmpeg-location", FFMPEG]
+    if COOKIES.exists():
+        cmd += ["--cookies", str(COOKIES)]
+    # YouTube: try several clients, newest first; harmless for other sites
+    cmd += ["--extractor-args", "youtube:player_client=default,web_safari,tv,android_vr"]
+    return cmd
+
+
+def fmt_for(quality: str) -> str:
+    q = (quality or "720").strip().lower()
+    if q in ("best", "max", "0"):
+        return "bv*+ba/b"
+    try:
+        h = int(q)
+    except ValueError:
+        h = 720
+    return f"bv*[height<={h}]+ba/b[height<={h}]/b"
+
+
+class InfoReq(BaseModel):
+    url: str
+
+
+class DlReq(BaseModel):
+    url: str
+    quality: Optional[str] = "720"
+
+
+def probe(url: str) -> dict:
+    cmd = base_cmd() + ["--dump-single-json", "--skip-download", url]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        err = (p.stderr or "").strip().splitlines()
+        raise RuntimeError(err[-1] if err else "extract failed")
+    data = json.loads(p.stdout)
+    return {
+        "id": data.get("id"),
+        "title": data.get("title"),
+        "duration": data.get("duration"),
+        "uploader": data.get("uploader") or data.get("channel"),
+        "extractor": data.get("extractor"),
+        "webpage_url": data.get("webpage_url"),
+        "thumbnail": data.get("thumbnail"),
+        "view_count": data.get("view_count"),
+    }
+
+
+def run_job(job_id: str, url: str, quality: str) -> None:
+    job = JOBS[job_id]
+    outdir = BASE / job_id
+    outdir.mkdir(parents=True, exist_ok=True)
+    template = str(outdir / "%(title).80s-%(id)s.%(ext)s")
+    cmd = base_cmd() + [
+        "-f", fmt_for(quality),
+        "--merge-output-format", "mp4",
+        "-o", template,
+        "--newline",
+        url,
+    ]
+    job["status"] = "downloading"
+    started = time.time()
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        tail = []
+        for line in p.stdout:  # type: ignore
+            line = line.strip()
+            if not line:
+                continue
+            tail.append(line)
+            tail = tail[-25:]
+            if "[download]" in line and "%" in line:
+                job["progress"] = line.split("]")[-1].strip()
+            if time.time() - started > JOB_TIMEOUT:
+                p.kill()
+                raise RuntimeError("timeout")
+        p.wait()
+        if p.returncode != 0:
+            err = "\n".join(tail[-6:])
+            raise RuntimeError(err or f"yt-dlp exit {p.returncode}")
+
+        files = [f for f in outdir.iterdir() if f.is_file() and not f.name.endswith(".part")]
+        if not files:
+            raise RuntimeError("no output file")
+        media = max(files, key=lambda f: f.stat().st_size)
+        job.update({
+            "status": "done",
+            "file": str(media),
+            "filename": media.name,
+            "size": media.stat().st_size,
+            "file_url": f"/file/{job_id}",
+            "finished_at": time.time(),
+        })
+        try:
+            job["meta"] = probe(url)
+        except Exception:
+            pass
+    except Exception as exc:  # noqa: BLE001
+        job.update({"status": "error", "error": str(exc)[-1200:], "finished_at": time.time()})
+    finally:
+        job["elapsed"] = round(time.time() - started, 1)
+
+
+@app.get("/")
+def root():
+    return {
+        "name": "video-downloader",
+        "docs": "/docs",
+        "endpoints": ["GET /health", "POST /info", "POST /download", "GET /job/{id}", "GET /file/{id}"],
+    }
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
+            "jobs": len(JOBS)}
+
+
+@app.post("/info")
+def info(req: InfoReq):
+    try:
+        return probe(req.url)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)[-1200:])
+
+
+@app.post("/download")
+def download(req: DlReq):
+    if not req.url.startswith("http"):
+        raise HTTPException(status_code=400, detail="url must start with http")
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "url": req.url,
+        "quality": req.quality or "720",
+        "status": "queued",
+        "created_at": time.time(),
+    }
+    threading.Thread(target=run_job, args=(job_id, req.url, req.quality or "720"), daemon=True).start()
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/job/{job_id}")
+def job_status(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="unknown job")
+    return {k: v for k, v in job.items() if k != "file"}
+
+
+@app.get("/file/{job_id}")
+def job_file(job_id: str):
+    job = JOBS.get(job_id)
+    if not job or job.get("status") != "done":
+        raise HTTPException(status_code=404, detail="file not ready")
+    path = Path(job["file"])
+    if not path.exists():
+        raise HTTPException(status_code=410, detail="file expired")
+    return FileResponse(path, media_type="application/octet-stream", filename=job["filename"])
+
+
+def cleaner() -> None:
+    while True:
+        time.sleep(120)
+        now = time.time()
+        for jid, job in list(JOBS.items()):
+            done_at = job.get("finished_at")
+            if done_at and now - done_at > FILE_TTL:
+                shutil.rmtree(BASE / jid, ignore_errors=True)
+                JOBS.pop(jid, None)
+        for d in BASE.iterdir():
+            if d.is_dir() and d.name not in JOBS:
+                try:
+                    if now - d.stat().st_mtime > FILE_TTL:
+                        shutil.rmtree(d, ignore_errors=True)
+                except Exception:
+                    pass
+
+
+try:
+    import edit as edit_mod  # noqa: E402
+
+    edit_mod.bind(JOBS, FFMPEG)
+    app.include_router(edit_mod.router)
+except Exception as exc:  # noqa: BLE001
+    print("edit module unavailable:", exc)
+
+
+threading.Thread(target=cleaner, daemon=True).start()
