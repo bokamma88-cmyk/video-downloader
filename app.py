@@ -274,5 +274,12 @@ try:
 except Exception as exc:  # noqa: BLE001
     print("edit module unavailable:", exc)
 
+try:
+    import motion as motion_mod  # noqa: E402
+
+    app.include_router(motion_mod.router)
+except Exception as exc:  # noqa: BLE001
+    print("motion module unavailable:", exc)
+
 
 threading.Thread(target=cleaner, daemon=True).start()
