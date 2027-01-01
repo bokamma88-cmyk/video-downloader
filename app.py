@@ -21,8 +21,10 @@ import subprocess
 import sys
 import threading
 import time
+import io
 import urllib.parse
 import urllib.request
+import zipfile
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -53,6 +55,33 @@ CHUNK = 25 * 1024 * 1024
 # so a dead proxy can never break Instagram/Facebook downloads.
 WARP_PROXY = os.environ.get("WARP_PROXY", "").strip()
 WARP_OK = False
+WARP_DIR = Path("/tmp/warp")
+WARP_ZIP = "https://github.com/bepass-org/warp-plus/releases/download/v1.2.6/warp-plus_linux-amd64.zip"
+
+
+def ensure_warp() -> str:
+    """Start warp-plus (userspace WireGuard SOCKS5, no root/TUN) and return its URL.
+
+    Downloading happens at boot because Render runs uvicorn directly, so build.sh
+    and start.sh never run here.
+    """
+    exe = WARP_DIR / "warp-plus"
+    try:
+        if not exe.exists():
+            WARP_DIR.mkdir(parents=True, exist_ok=True)
+            with urllib.request.urlopen(WARP_ZIP, timeout=180) as resp:
+                blob = resp.read()
+            zipfile.ZipFile(io.BytesIO(blob)).extractall(WARP_DIR)
+            exe.chmod(0o755)
+        if not exe.exists():
+            return ""
+        log = open("/tmp/warp.log", "wb")
+        subprocess.Popen([str(exe), "-4", "--bind", "127.0.0.1:8086"],
+                         stdout=log, stderr=subprocess.STDOUT)
+        time.sleep(12)
+        return "socks5://127.0.0.1:8086"
+    except Exception:
+        return ""
 
 
 # ---- ffmpeg (Render's python runtime has none; imageio-ffmpeg ships a static build)
@@ -199,7 +228,12 @@ def warp_probe() -> None:
 
 @app.on_event("startup")
 def _startup() -> None:
-    threading.Thread(target=warp_probe, daemon=True).start()
+    def boot() -> None:
+        global WARP_PROXY
+        if not WARP_PROXY:
+            WARP_PROXY = ensure_warp()
+        warp_probe()
+    threading.Thread(target=boot, daemon=True).start()
 
 
 def run_job(job_id: str, url: str, quality: str) -> None:
