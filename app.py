@@ -202,7 +202,8 @@ def root():
 @app.get("/health")
 def health():
     return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
-            "jobs": len(JOBS)}
+            "jobs": len(JOBS),
+            "pot": (pot_mod.status() if pot_mod else None)}
 
 
 @app.post("/info")
@@ -280,6 +281,14 @@ try:
     app.include_router(motion_mod.router)
 except Exception as exc:  # noqa: BLE001
     print("motion module unavailable:", exc)
+
+try:
+    import pot as pot_mod  # noqa: E402
+
+    pot_mod.ensure_provider()
+except Exception as exc:  # noqa: BLE001
+    pot_mod = None
+    print("pot bootstrap unavailable:", exc)
 
 
 threading.Thread(target=cleaner, daemon=True).start()
