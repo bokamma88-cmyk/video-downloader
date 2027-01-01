@@ -16,6 +16,8 @@ import base64
 import json
 import mimetypes
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -200,7 +202,8 @@ def upload_big(path: Path, filename: str) -> str:
                                     "size": size, "t": mime})
         req = urllib.request.Request(
             f"{BIGFILES_URL}/up?{q}", data=data, method="POST",
-            headers={"x-secret": BIGFILES_SECRET, "content-type": "application/octet-stream"},
+            headers={"x-secret": BIGFILES_SECRET, "content-type": "application/octet-stream",
+                         "user-agent": "video-downloader/1.0"},
         )
         with urllib.request.urlopen(req, timeout=240) as resp:
             body = json.loads(resp.read().decode("utf-8", "replace"))
@@ -226,6 +229,64 @@ def warp_probe() -> None:
         WARP_OK = False
 
 
+PROXY_LIST_URL = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
+YT_TEST_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+PROXY_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$")
+
+
+def proxy_works(proxy: str, timeout: int = 45) -> bool:
+    try:
+        cmd = [sys.executable, "-m", "yt_dlp", "--proxy", proxy, "--simulate", "--no-warnings",
+               "--socket-timeout", "15", "--print", "%(title)s", YT_TEST_URL]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0 and bool(p.stdout.strip())
+    except Exception:
+        return False
+
+
+def find_proxy(limit: int = 18) -> str:
+    """Grab a public proxy list and return the first one that really reaches YouTube."""
+    try:
+        req = urllib.request.Request(PROXY_LIST_URL, headers={"user-agent": "video-downloader/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            lines = resp.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return ""
+    cands = [ln.strip() for ln in lines if PROXY_RE.match(ln.strip())]
+    random.shuffle(cands)
+    for cand in cands[:limit]:
+        px = "http://" + cand
+        if proxy_works(px):
+            return px
+    return ""
+
+
+def proxy_watchdog() -> None:
+    """Keep YouTube alive with no human involved: re-check every 20 minutes and
+    swap in a fresh working proxy when the current one dies."""
+    global WARP_PROXY, WARP_OK
+    while True:
+        time.sleep(1200)
+        if not WARP_PROXY:
+            continue
+        if proxy_works(WARP_PROXY):
+            WARP_OK = True
+            continue
+        WARP_OK = False
+        time.sleep(25)
+        if proxy_works(WARP_PROXY):
+            WARP_OK = True
+            continue
+        fresh = find_proxy()
+        if fresh:
+            WARP_PROXY = fresh
+            WARP_OK = True
+            try:
+                Path("/tmp/proxy.txt").write_text(fresh)
+            except Exception:
+                pass
+
+
 @app.on_event("startup")
 def _startup() -> None:
     def boot() -> None:
@@ -233,6 +294,8 @@ def _startup() -> None:
         if not WARP_PROXY:
             WARP_PROXY = ensure_warp()
         warp_probe()
+        if WARP_PROXY:
+            threading.Thread(target=proxy_watchdog, daemon=True).start()
     threading.Thread(target=boot, daemon=True).start()
 
 
@@ -313,7 +376,7 @@ def health():
     return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
             "jobs": len(JOBS),
             "bigfiles": bool(BIGFILES_SECRET),
-            "warp": {"proxy": bool(WARP_PROXY), "ok": WARP_OK},
+            "warp": {"proxy": bool(WARP_PROXY), "ok": WARP_OK, "url": WARP_PROXY},
             "pot": (pot_mod.status() if pot_mod else None)}
 
 
