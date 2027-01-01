@@ -458,10 +458,35 @@ def warpcheck(req: ProbeReq):
             "warp_proxy": WARP_PROXY, "warp_log": log_tail}
 
 
+_FB = {"state": "idle", "log": ""}
+
+
+def _fb_boot() -> None:
+    _FB["state"] = "installing"
+    try:
+        p = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"],
+                           capture_output=True, text=True, timeout=900)
+        _FB["log"] = ((p.stdout or "")[-600:] + (p.stderr or "")[-600:])[-1200:]
+        _FB["state"] = "installed" if p.returncode == 0 else "install_failed"
+    except Exception as exc:  # noqa: BLE001
+        _FB["log"] = str(exc)[:400]
+        _FB["state"] = "install_failed"
+
+
+@app.post("/fbboot")
+def fbboot():
+    """Download the Chromium build in the background (Render runs uvicorn directly,
+    so the build command never installs it)."""
+    if _FB["state"] in ("idle", "install_failed"):
+        _FB["state"] = "starting"
+        threading.Thread(target=_fb_boot, daemon=True).start()
+    return {"state": _FB["state"], "log": _FB["log"][-400:]}
+
+
 @app.post("/fbtest")
 def fbtest():
     """Feasibility probe: can this free instance run a headless browser at all?"""
-    out = {"python": sys.version.split()[0]}
+    out = {"python": sys.version.split()[0], "browser_state": _FB["state"], "boot_log": _FB["log"][-300:]}
     try:
         out["mem_total_mb"] = round(int(open("/proc/meminfo").read().split()[1]) / 1024)
     except Exception:
