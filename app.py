@@ -267,6 +267,47 @@ def cleaner() -> None:
                     pass
 
 
+PROBES: dict = {}
+
+
+def _probe_clients(job_id: str, url: str) -> None:
+    """Try every yt-dlp player client against a YouTube URL and record what happens."""
+    clients = ["tv", "tv_embedded", "web_safari", "mweb", "android_vr", "ios",
+               "web_embedded", "web", "android", "tv_simply"]
+    results = {}
+    PROBES[job_id] = {"status": "running", "url": url, "results": results}
+    for c in clients:
+        cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--simulate",
+               "--socket-timeout", "20", "--extractor-args",
+               f"youtube:player_client={c}", "--print", "%(title)s|%(duration)s|%(format_id)s", url]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            if p.returncode == 0 and p.stdout.strip():
+                results[c] = {"ok": True, "out": p.stdout.strip()[:200]}
+            else:
+                tail = (p.stderr or "").strip().splitlines()
+                results[c] = {"ok": False, "err": (tail[-1] if tail else "")[:200]}
+        except subprocess.TimeoutExpired:
+            results[c] = {"ok": False, "err": "timeout"}
+    PROBES[job_id]["status"] = "done"
+
+
+@app.post("/ytprobe")
+def ytprobe(req: InfoReq):
+    job_id = uuid.uuid4().hex[:10]
+    PROBES[job_id] = {"status": "running", "url": req.url, "results": {}}
+    threading.Thread(target=_probe_clients, args=(job_id, req.url), daemon=True).start()
+    return {"probe_id": job_id}
+
+
+@app.get("/ytprobe/{probe_id}")
+def ytprobe_status(probe_id: str):
+    job = PROBES.get(probe_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="unknown probe")
+    return job
+
+
 try:
     import edit as edit_mod  # noqa: E402
 
