@@ -4,3 +4,4 @@ yt-dlp
 imageio-ffmpeg>=0.6.0
 python-multipart
 bgutil-ytdlp-pot-provider
+playwright
