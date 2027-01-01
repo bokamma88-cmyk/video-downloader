@@ -458,6 +458,48 @@ def warpcheck(req: ProbeReq):
             "warp_proxy": WARP_PROXY, "warp_log": log_tail}
 
 
+@app.post("/fbtest")
+def fbtest():
+    """Feasibility probe: can this free instance run a headless browser at all?"""
+    out = {"python": sys.version.split()[0]}
+    try:
+        out["mem_total_mb"] = round(int(open("/proc/meminfo").read().split()[1]) / 1024)
+    except Exception:
+        pass
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:  # noqa: BLE001
+        out["playwright"] = "import failed: " + str(exc)[:200]
+        out["ok"] = False
+        return out
+    out["playwright"] = "imported"
+    t0 = time.time()
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True, args=[
+                "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--single-process"])
+            out["launch_secs"] = round(time.time() - t0, 1)
+            pg = b.new_page()
+            t1 = time.time()
+            pg.goto("https://example.com", timeout=60000)
+            out["example_secs"] = round(time.time() - t1, 1)
+            out["title"] = pg.title()
+            t2 = time.time()
+            try:
+                pg.goto("https://m.facebook.com/", timeout=90000)
+                out["fb_secs"] = round(time.time() - t2, 1)
+                out["fb_title"] = pg.title()[:80]
+            except Exception as exc:  # noqa: BLE001
+                out["fb_error"] = str(exc)[:300]
+            b.close()
+        out["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        out["ok"] = False
+        out["error"] = str(exc)[:600]
+    out["total_secs"] = round(time.time() - t0, 1)
+    return out
+
+
 def cleaner() -> None:
     while True:
         time.sleep(120)
