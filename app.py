@@ -385,7 +385,12 @@ def warpcheck(req: ProbeReq):
     direct = run(None)
     via_warp = run(WARP_PROXY) if WARP_PROXY else {"ok": False, "error": "no WARP_PROXY"}
     WARP_OK = bool(via_warp.get("ok"))
-    return {"direct": direct, "warp": via_warp, "warp_enabled": WARP_OK}
+    try:
+        log_tail = Path("/tmp/warp.log").read_bytes()[-900:].decode("utf-8", "replace")
+    except Exception:
+        log_tail = ""
+    return {"direct": direct, "warp": via_warp, "warp_enabled": WARP_OK,
+            "warp_proxy": WARP_PROXY, "warp_log": log_tail}
 
 
 def cleaner() -> None:
