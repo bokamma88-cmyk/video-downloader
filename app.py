@@ -92,7 +92,7 @@ def base_cmd() -> list:
     if COOKIES.exists():
         cmd += ["--cookies", str(COOKIES)]
     # YouTube: try several clients, newest first; harmless for other sites
-    cmd += ["--extractor-args", "youtube:player_client=default,web_safari,tv,android_vr"]
+    cmd += ["--extractor-args", "youtube:player_client=default,web_safari,tv,android_vr;fetch_pot=always"]
     return cmd
 
 
