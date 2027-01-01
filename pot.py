@@ -64,6 +64,8 @@ def _build_provider() -> bool:
         return True
     env = dict(os.environ)
     env["PATH"] = f"{NODE_DIR / 'bin'}:{env.get('PATH', '')}"
+    env["NODE_ENV"] = "development"          # devDependencies hold typescript
+    env.pop("NPM_CONFIG_PRODUCTION", None)
     if not BGUTIL.exists():
         _log("cloning bgutil")
         subprocess.run(
@@ -72,11 +74,17 @@ def _build_provider() -> bool:
             check=True, capture_output=True, env=env,
         )
     _log("npm install")
-    subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=BGUTIL / "server",
-                   check=True, capture_output=True, env=env)
+    npm = subprocess.run(["npm", "install", "--include=dev", "--no-audit", "--no-fund"],
+                         cwd=BGUTIL / "server", capture_output=True, text=True, env=env)
+    if npm.returncode != 0:
+        _log("npm failed: " + (npm.stderr or npm.stdout or "")[-400:])
+        return False
     _log("tsc")
-    subprocess.run(["npx", "tsc"], cwd=BGUTIL / "server", check=True,
-                   capture_output=True, env=env)
+    tsc = subprocess.run([str(NODE_DIR / "bin" / "npx"), "tsc"], cwd=BGUTIL / "server",
+                         capture_output=True, text=True, env=env)
+    if tsc.returncode != 0:
+        _log("tsc failed: " + (tsc.stderr or tsc.stdout or "")[-400:])
+        return False
     return SERVER_JS.exists()
 
 
