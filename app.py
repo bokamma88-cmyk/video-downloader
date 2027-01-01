@@ -376,6 +376,8 @@ def health():
     return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
             "jobs": len(JOBS),
             "bigfiles": bool(BIGFILES_SECRET),
+            "bf_min_mb": BIGFILES_MIN_MB,
+            "bf_len": len(BIGFILES_SECRET),
             "warp": {"proxy": bool(WARP_PROXY), "ok": WARP_OK, "url": WARP_PROXY},
             "pot": (pot_mod.status() if pot_mod else None)}
 
