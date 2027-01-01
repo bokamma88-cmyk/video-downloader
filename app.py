@@ -48,6 +48,13 @@ BIGFILES_SECRET = os.environ.get("BIGFILES_SECRET", "").strip()
 BIGFILES_MIN_MB = int(os.environ.get("BIGFILES_MIN_MB", "18"))
 CHUNK = 25 * 1024 * 1024
 
+# ---- optional WARP egress (warp-plus SOCKS5 started by start.sh).
+# Used only for YouTube URLs, and only when a startup probe proved it works,
+# so a dead proxy can never break Instagram/Facebook downloads.
+WARP_PROXY = os.environ.get("WARP_PROXY", "").strip()
+WARP_OK = False
+
+
 # ---- ffmpeg (Render's python runtime has none; imageio-ffmpeg ships a static build)
 FFMPEG = None
 try:
@@ -88,7 +95,7 @@ def yt_dlp_version() -> str:
         return "unknown"
 
 
-def base_cmd() -> list:
+def base_cmd(url: str = "") -> list:
     cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
@@ -101,6 +108,8 @@ def base_cmd() -> list:
     ]
     if FFMPEG:
         cmd += ["--ffmpeg-location", FFMPEG]
+    if WARP_OK and WARP_PROXY and ("youtube.com" in url or "youtu.be" in url):
+        cmd += ["--proxy", WARP_PROXY]
     if COOKIES.exists():
         cmd += ["--cookies", str(COOKIES)]
     # YouTube: try several clients, newest first; harmless for other sites
@@ -129,7 +138,7 @@ class DlReq(BaseModel):
 
 
 def probe(url: str) -> dict:
-    cmd = base_cmd() + ["--dump-single-json", "--skip-download", url]
+    cmd = base_cmd(url) + ["--dump-single-json", "--skip-download", url]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         err = (p.stderr or "").strip().splitlines()
@@ -173,12 +182,32 @@ def upload_big(path: Path, filename: str) -> str:
     return link
 
 
+def warp_probe() -> None:
+    """Check once at startup whether YouTube is reachable through WARP."""
+    global WARP_OK
+    if not WARP_PROXY:
+        return
+    try:
+        cmd = [sys.executable, "-m", "yt_dlp", "--proxy", WARP_PROXY,
+               "--simulate", "--no-warnings", "--socket-timeout", "25", "--print", "%(title)s",
+               "https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
+        WARP_OK = out.returncode == 0 and bool(out.stdout.strip())
+    except Exception:
+        WARP_OK = False
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    threading.Thread(target=warp_probe, daemon=True).start()
+
+
 def run_job(job_id: str, url: str, quality: str) -> None:
     job = JOBS[job_id]
     outdir = BASE / job_id
     outdir.mkdir(parents=True, exist_ok=True)
     template = str(outdir / "%(title).80s-%(id)s.%(ext)s")
-    cmd = base_cmd() + [
+    cmd = base_cmd(url) + [
         "-f", fmt_for(quality),
         "--merge-output-format", "mp4",
         "-o", template,
@@ -250,6 +279,7 @@ def health():
     return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
             "jobs": len(JOBS),
             "bigfiles": bool(BIGFILES_SECRET),
+            "warp": {"proxy": bool(WARP_PROXY), "ok": WARP_OK},
             "pot": (pot_mod.status() if pot_mod else None)}
 
 
@@ -294,6 +324,34 @@ def job_file(job_id: str):
     if not path.exists():
         raise HTTPException(status_code=410, detail="file expired")
     return FileResponse(path, media_type="application/octet-stream", filename=job["filename"])
+
+
+class ProbeReq(BaseModel):
+    url: str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+@app.post("/warpcheck")
+def warpcheck(req: ProbeReq):
+    """Live test: YouTube through WARP vs direct. Answers in one call."""
+    global WARP_OK
+    def run(proxy: Optional[str]) -> dict:
+        cmd = [sys.executable, "-m", "yt_dlp", "--simulate", "--no-warnings",
+               "--socket-timeout", "25", "--print", "%(title)s|%(duration)s"]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd.append(req.url)
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=170)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[-300:]}
+        return {"ok": p.returncode == 0, "out": (p.stdout or "").strip()[:200],
+                "error": (p.stderr or "").strip()[-400:], "secs": round(time.time() - t0, 1)}
+
+    direct = run(None)
+    via_warp = run(WARP_PROXY) if WARP_PROXY else {"ok": False, "error": "no WARP_PROXY"}
+    WARP_OK = bool(via_warp.get("ok"))
+    return {"direct": direct, "warp": via_warp, "warp_enabled": WARP_OK}
 
 
 def cleaner() -> None:
