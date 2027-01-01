@@ -14,12 +14,15 @@ Files live in /tmp and are deleted after FILE_TTL seconds.
 
 import base64
 import json
+import mimetypes
 import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -35,6 +38,15 @@ BASE.mkdir(parents=True, exist_ok=True)
 FILE_TTL = int(os.environ.get("FILE_TTL", "3600"))          # seconds a finished file stays
 MAX_FILESIZE = os.environ.get("MAX_FILESIZE", "250M")        # yt-dlp --max-filesize
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
+
+# ---- big-file host: Cloudflare Worker "bigfiles" (KV, chunked, 7-day expiry).
+# Free, no card. Files at or over BIGFILES_MIN_MB are uploaded there and handed
+# back as a public direct link, so Telegram's 20 MB-by-URL / 50 MB-upload caps
+# stop mattering.
+BIGFILES_URL = os.environ.get("BIGFILES_URL", "https://bigfiles.bokamma88.workers.dev").rstrip("/")
+BIGFILES_SECRET = os.environ.get("BIGFILES_SECRET", "").strip()
+BIGFILES_MIN_MB = int(os.environ.get("BIGFILES_MIN_MB", "18"))
+CHUNK = 25 * 1024 * 1024
 
 # ---- ffmpeg (Render's python runtime has none; imageio-ffmpeg ships a static build)
 FFMPEG = None
@@ -135,6 +147,32 @@ def probe(url: str) -> dict:
     }
 
 
+def upload_big(path: Path, filename: str) -> str:
+    """Upload a file to the bigfiles Worker in 25 MB chunks; return the public link."""
+    size = path.stat().st_size
+    total = max(1, (size + CHUNK - 1) // CHUNK)
+    fid = uuid.uuid4().hex[:20]
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    link = ""
+    for i in range(total):
+        with path.open("rb") as fh:
+            fh.seek(i * CHUNK)
+            data = fh.read(CHUNK)
+        q = urllib.parse.urlencode({"id": fid, "i": i, "n": total, "name": filename,
+                                    "size": size, "t": mime})
+        req = urllib.request.Request(
+            f"{BIGFILES_URL}/up?{q}", data=data, method="POST",
+            headers={"x-secret": BIGFILES_SECRET, "content-type": "application/octet-stream"},
+        )
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+        if body.get("url"):
+            link = body["url"]
+    if not link:
+        raise RuntimeError("upload finished without a link")
+    return link
+
+
 def run_job(job_id: str, url: str, quality: str) -> None:
     job = JOBS[job_id]
     outdir = BASE / job_id
@@ -184,6 +222,13 @@ def run_job(job_id: str, url: str, quality: str) -> None:
             job["meta"] = probe(url)
         except Exception:
             pass
+        if BIGFILES_SECRET and job["size"] >= BIGFILES_MIN_MB * 1024 * 1024:
+            job["status"] = "uploading"
+            try:
+                job["link"] = upload_big(media, media.name)
+            except Exception as exc:  # noqa: BLE001
+                job["upload_error"] = str(exc)[-300:]
+            job["status"] = "done"
     except Exception as exc:  # noqa: BLE001
         job.update({"status": "error", "error": str(exc)[-1200:], "finished_at": time.time()})
     finally:
@@ -195,7 +240,8 @@ def root():
     return {
         "name": "video-downloader",
         "docs": "/docs",
-        "endpoints": ["GET /health", "POST /info", "POST /download", "GET /job/{id}", "GET /file/{id}"],
+        "endpoints": ["GET /health", "POST /info", "POST /download", "GET /job/{id}", "GET /file/{id}",
+                      "POST /edit", "POST /timeline", "POST /motion"],
     }
 
 
@@ -203,6 +249,7 @@ def root():
 def health():
     return {"ok": True, "yt_dlp": yt_dlp_version(), "ffmpeg": FFMPEG, "cookies": COOKIES.exists(),
             "jobs": len(JOBS),
+            "bigfiles": bool(BIGFILES_SECRET),
             "pot": (pot_mod.status() if pot_mod else None)}
 
 
