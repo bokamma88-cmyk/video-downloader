@@ -368,6 +368,7 @@ def root():
         "docs": "/docs",
         "endpoints": ["GET /health", "POST /info", "POST /download", "GET /job/{id}", "GET /file/{id}",
                       "POST /edit", "POST /timeline", "POST /motion",
+                      "POST /trim/upload", "POST /merge/upload",
                       "POST /compress/upload", "GET /compress/{id}", "POST /ytsearch"],
     }
 
@@ -602,6 +603,14 @@ try:
     app.include_router(compress_mod.router)
 except Exception as exc:  # noqa: BLE001
     print("compress module unavailable:", exc)
+
+try:
+    import cut as cut_mod  # noqa: E402
+
+    cut_mod.bind(JOBS, FFMPEG)
+    app.include_router(cut_mod.router)
+except Exception as exc:  # noqa: BLE001
+    print("cut module unavailable:", exc)
 
 try:
     import motion as motion_mod  # noqa: E402
