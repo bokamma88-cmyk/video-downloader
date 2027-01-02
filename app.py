@@ -367,7 +367,8 @@ def root():
         "name": "video-downloader",
         "docs": "/docs",
         "endpoints": ["GET /health", "POST /info", "POST /download", "GET /job/{id}", "GET /file/{id}",
-                      "POST /edit", "POST /timeline", "POST /motion"],
+                      "POST /edit", "POST /timeline", "POST /motion",
+                      "POST /compress/upload", "GET /compress/{id}", "POST /ytsearch"],
     }
 
 
@@ -379,7 +380,9 @@ def health():
             "bf_min_mb": BIGFILES_MIN_MB,
             "bf_len": len(BIGFILES_SECRET),
             "warp": {"proxy": bool(WARP_PROXY), "ok": WARP_OK, "url": WARP_PROXY},
-            "pot": (pot_mod.status() if pot_mod else None)}
+            "pot": (pot_mod.status() if pot_mod else None),
+            "compress": True,
+            "ytsearch": True}
 
 
 @app.post("/info")
@@ -591,6 +594,14 @@ try:
     app.include_router(edit_mod.router)
 except Exception as exc:  # noqa: BLE001
     print("edit module unavailable:", exc)
+
+try:
+    import compress as compress_mod  # noqa: E402
+
+    compress_mod.bind(JOBS, FFMPEG)
+    app.include_router(compress_mod.router)
+except Exception as exc:  # noqa: BLE001
+    print("compress module unavailable:", exc)
 
 try:
     import motion as motion_mod  # noqa: E402
