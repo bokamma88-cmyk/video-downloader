@@ -41,9 +41,9 @@ JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "900"))
 
 # tier -> (max longest side, crf, audio kbps, preset)
 TIERS = {
-    "high": {"dim": 1080, "crf": 26, "abr": "96k", "preset": "veryfast"},
-    "medium": {"dim": 720, "crf": 30, "abr": "64k", "preset": "veryfast"},
-    "small": {"dim": 480, "crf": 34, "abr": "48k", "preset": "veryfast"},
+    "high": {"dim": 0, "crf": 22, "abr": "128k", "preset": "veryfast"},
+    "medium": {"dim": 0, "crf": 27, "abr": "96k", "preset": "veryfast"},
+    "small": {"dim": 0, "crf": 31, "abr": "64k", "preset": "veryfast"},
 }
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp", ".ts", ".flv", ".wmv"}
@@ -187,15 +187,23 @@ def compress_video(src: Path, out: Path, spec: dict, job: dict) -> dict:
         settings["video_kbps"] = v_kbps or None
 
     if v_kbps:
-        # single pass, VBV-capped: lands close to the target and is ~3x faster
-        # than two-pass on the free Render instance
-        settings["maxrate_kbps"] = int(v_kbps * 1.1)
-        _run_ffmpeg(base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
-                            "-pix_fmt", "yuv420p", "-vf", vf_arg,
-                            "-crf", str(t["crf"]),
-                            "-maxrate", f"{settings['maxrate_kbps']}k",
-                            "-bufsize", f"{int(v_kbps * 2)}k"] +
-                    audio_args + ["-movflags", "+faststart", str(out)], JOB_TIMEOUT)
+        # two-pass at the target bitrate: accurate size, no wasted bits.
+        # pass 1 runs ultrafast so the extra pass stays cheap.
+        settings["two_pass"] = True
+        passlog = f"/tmp/pass-{job['compress_id']}"
+        common = base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
+                         "-pix_fmt", "yuv420p", "-vf", vf_arg,
+                         "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.2)}k",
+                         "-bufsize", f"{int(v_kbps * 2)}k"]
+        fast = [x if x != t["preset"] else "ultrafast" for x in common]
+        _run_ffmpeg(fast + ["-pass", "1", "-passlogfile", passlog, "-an", "-f", "mp4", "/dev/null"], JOB_TIMEOUT)
+        _run_ffmpeg(common + ["-pass", "2", "-passlogfile", passlog] + audio_args +
+                    ["-movflags", "+faststart", str(out)], JOB_TIMEOUT)
+        for f in Path("/tmp").glob(f"pass-{job['compress_id']}*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
     else:
         _run_ffmpeg(base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
                             "-pix_fmt", "yuv420p", "-vf", vf_arg, "-crf", str(t["crf"])] +
