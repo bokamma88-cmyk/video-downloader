@@ -187,20 +187,15 @@ def compress_video(src: Path, out: Path, spec: dict, job: dict) -> dict:
         settings["video_kbps"] = v_kbps or None
 
     if v_kbps:
-        settings["two_pass"] = True
-        passlog = f"/tmp/pass-{job['compress_id']}"
-        common = base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
-                         "-pix_fmt", "yuv420p", "-vf", vf_arg,
-                         "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.25)}k",
-                         "-bufsize", f"{int(v_kbps * 2)}k"]
-        _run_ffmpeg(common + ["-pass", "1", "-passlogfile", passlog, "-an", "-f", "mp4", "/dev/null"], JOB_TIMEOUT)
-        _run_ffmpeg(common + ["-pass", "2", "-passlogfile", passlog] + audio_args +
-                    ["-movflags", "+faststart", str(out)], JOB_TIMEOUT)
-        for f in Path("/tmp").glob(f"pass-{job['compress_id']}*"):
-            try:
-                f.unlink()
-            except Exception:
-                pass
+        # single pass, VBV-capped: lands close to the target and is ~3x faster
+        # than two-pass on the free Render instance
+        settings["maxrate_kbps"] = int(v_kbps * 1.1)
+        _run_ffmpeg(base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
+                            "-pix_fmt", "yuv420p", "-vf", vf_arg,
+                            "-crf", str(t["crf"]),
+                            "-maxrate", f"{settings['maxrate_kbps']}k",
+                            "-bufsize", f"{int(v_kbps * 2)}k"] +
+                    audio_args + ["-movflags", "+faststart", str(out)], JOB_TIMEOUT)
     else:
         _run_ffmpeg(base + ["-c:v", "libx264", "-preset", t["preset"], "-profile:v", "high",
                             "-pix_fmt", "yuv420p", "-vf", vf_arg, "-crf", str(t["crf"])] +
