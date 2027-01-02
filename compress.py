@@ -256,6 +256,17 @@ def compress_image(src: Path, out: Path, spec: dict, job: dict) -> dict:
     return settings
 
 
+# ---------------------------------------------------------------- zip
+
+def compress_zip(src: Path, out: Path, spec: dict, job: dict) -> dict:
+    import zipfile
+
+    name = re.sub(r"[^\w.\-\u0600-\u06FF]+", "_", src.name)[:80] or "file"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.write(src, arcname=name)
+    return {"tier": "zip", "method": "zip", "deflate": 9, "entry": name}
+
+
 # ---------------------------------------------------------------- worker thread
 
 def _process(cid: str, src: Path, spec: dict) -> None:
@@ -268,7 +279,10 @@ def _process(cid: str, src: Path, spec: dict) -> None:
         before = src.stat().st_size
         kind = _kind_of(src, spec)
         job["kind"] = kind
-        if kind == "image":
+        if kind == "file":
+            out = outdir / "out.zip"
+            settings = compress_zip(src, out, spec, job)
+        elif kind == "image":
             out = outdir / "out.img"
             settings = compress_image(src, out, spec, job)
             final = outdir / ("out." + settings.get("format", "jpg"))
